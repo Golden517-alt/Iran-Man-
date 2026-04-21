@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Sorcerer Supreme — Magic Shield AR</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@400;700;900&display=swap');
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  :root {
+    --orange:   #FF6A00;
+    --amber:    #FFB347;
+    --gold:     #FFD700;
+    --ember:    #FF3D00;
+    --glow:     #FF8C00;
+    --dark:     #0a0604;
+  }
+
+  html, body {
+    width: 100%; height: 100%;
+    background: var(--dark);
+    overflow: hidden;
+    font-family: 'Cinzel', serif;
+  }
+
+  #ui-overlay {
+    position: fixed; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: flex-end;
+    pointer-events: none;
+    z-index: 10;
+    padding-bottom: 32px;
+  }
+
+  #status {
+    font-size: 13px;
+    letter-spacing: 0.25em;
+    text-transform: uppercase;
+    color: var(--amber);
+    text-shadow: 0 0 12px var(--orange), 0 0 24px var(--ember);
+    opacity: 0.85;
+    transition: opacity 0.5s;
+  }
+
+  #title-badge {
+    position: fixed;
+    top: 20px; left: 50%;
+    transform: translateX(-50%);
+    font-size: 11px;
+    letter-spacing: 0.4em;
+    color: var(--gold);
+    text-shadow: 0 0 8px var(--orange);
+    opacity: 0.6;
+    pointer-events: none;
+    z-index: 11;
+  }
+
+  /* video feed */
+  #video {
+    position: fixed; inset: 0;
+    width: 100%; height: 100%;
+    object-fit: cover;
+    transform: scaleX(-1);
+    opacity: 0;
+  }
+
+  /* main canvas on top of video */
+  #canvas {
+    position: fixed; inset: 0;
+    width: 100%; height: 100%;
+    transform: scaleX(-1);
+  }
+
+  /* loading spinner */
+  #loader {
+    position: fixed; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    background: var(--dark);
+    z-index: 20;
+    gap: 24px;
+    transition: opacity 0.8s;
+  }
+  #loader.hidden { opacity: 0; pointer-events: none; }
+
+  .spinner {
+    width: 64px; height: 64px;
+    border: 3px solid transparent;
+    border-top-color: var(--orange);
+    border-right-color: var(--amber);
+    border-radius: 50%;
+    animation: spin 1s linear infinite;
+    box-shadow: 0 0 20px var(--orange), 0 0 40px var(--ember);
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .loader-text {
+    font-size: 12px;
+    letter-spacing: 0.35em;
+    color: var(--amber);
+    text-shadow: 0 0 10px var(--orange);
+    text-transform: uppercase;
+  }
+</style>
+</head>
+<body>
+
+<div id="loader">
+  <div class="spinner"></div>
+  <div class="loader-text">Initialising Sorcery…</div>
+</div>
+
+<div id="title-badge">✦ SORCERER SUPREME ✦</div>
+
+<video id="video" autoplay playsinline muted></video>
+<canvas id="canvas"></canvas>
+
+<div id="ui-overlay">
+  <div id="status">Awaiting open hand…</div>
+</div>
+
+<script type="module">
+// ─── MediaPipe Hands via CDN ───────────────────────────────────────────────
+import {
+  FilesetResolver,
+  HandLandmarker
+} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const video   = document.getElementById('video');
+const canvas  = document.getElementById('canvas');
+const ctx     = canvas.getContext('2d');
+const loader  = document.getElementById('loader');
+const status  = document.getElementById('status');
+
+let landmarker = null;
+let lastVideoTime = -1;
+let globalT = 0;          // master clock (seconds)
+let shieldAlpha = 0;      // fade-in when hand detected
+
+// ─── Init MediaPipe ────────────────────────────────────────────────────────
+async function init() {
+  const vision = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+  );
+
+  landmarker = await HandLandmarker.createFromOptions(vision, {
+    baseOptions: {
+      modelAssetPath:
+        "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+      delegate: "GPU"
+    },
+    runningMode: "VIDEO",
+    numHands: 2
+  });
+
+  // webcam
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } }
+  });
+  video.srcObject = stream;
+  video.addEventListener('loadeddata', () => {
+    loader.classList.add('hidden');
+    requestAnimationFrame(loop);
+  });
+}
+
+// ─── Resize canvas ────────────────────────────────────────────────────────
+function resize() {
+  canvas.width  = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ─── Helpers ──────────────────────────────────────────────────────────────
+const lerp = (a, b, t) => a + (b - a) * t;
+const rand = (lo, hi) => Math.random() * (hi - lo) + lo;
+
+// HSL orange palette
+function sorcererColor(hueOffset = 0, alpha = 1) {
+  const h = 28 + hueOffset;   // 28 = orange-amber
+  return `hsla(${h},100%,60%,${alpha})`;
+}
+
+// ─── Palm-centre from landmarks ───────────────────────────────────────────
+// We use the average of wrist + MCP joints for a stable anchor
+const PALM_IDS = [0, 5, 9, 13, 17];
+
+function palmCenter(lms, W, H) {
+  let sx = 0, sy = 0;
+  for (const id of PALM_IDS) { sx += lms[id].x; sy += lms[id].y; }
+  return { x: sx / PALM_IDS.length * W, y: sy / PALM_IDS.length * H };
+}
+
+function palmRadius(lms, W, H) {
+  // distance wrist → middle-finger MCP × scale
+  const w = lms[0], m = lms[9];
+  const dx = (m.x - w.x) * W, dy = (m.y - w.y) * H;
+  return Math.sqrt(dx*dx + dy*dy) * 1.6;
+}
+
+// ─── Shield drawing ───────────────────────────────────────────────────────
+// Spark pool
+const sparks = Array.from({ length: 80 }, () => ({
+  angle: rand(0, Math.PI * 2),
+  radius: rand(0.5, 1.1),
+  speed: rand(0.3, 1.4),
+  life: rand(0, 1),
+  size: rand(1.5, 4),
+  hue: rand(-15, 25)
+}));
+
+function updateSparks(dt) {
+  for (const s of sparks) {
+    s.angle += s.speed * dt * (Math.random() > 0.5 ? 1 : -1) * 0.4;
+    s.life  += dt * 0.5;
+    if (s.life > 1) {
+      s.life   = 0;
+      s.radius = rand(0.5, 1.1);
+      s.speed  = rand(0.3, 1.4);
+      s.hue    = rand(-15, 25);
+      s.size   = rand(1.5, 4);
+    }
+  }
+}
+
+function drawShield(cx, cy, R, t, alpha) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(cx, cy);
+
+  // ── Ambient base glow ───────────────────────────────────────────────────
+  const bg = ctx.createRadialGradient(0, 0, 0, 0, 0, R * 1.05);
+  bg.addColorStop(0,   `hsla(28,100%,60%,0.18)`);
+  bg.addColorStop(0.6, `hsla(20,100%,45%,0.08)`);
+  bg.addColorStop(1,   `hsla(15,100%,30%,0.0)`);
+  ctx.fillStyle = bg;
+  ctx.beginPath(); ctx.arc(0, 0, R * 1.05, 0, Math.PI * 2); ctx.fill();
+
+  // ── Layer 1 – outer ring ────────────────────────────────────────────────
+  drawRing(R * 1.0, 3,   t,        0.9);
+  drawRing(R * 0.96, 1.5, -t * 0.7, 0.5);
+
+  // ── Layer 2 – Mandala petals (rotating outer) ───────────────────────────
+  drawMandala(R, 12, t * 0.4, 0.82, 0.55);
+
+  // ── Layer 3 – Second mandala (counter-rotate) ──────────────────────────
+  drawMandala(R * 0.72, 8, -t * 0.55, 0.88, 0.7);
+
+  // ── Layer 4 – Inner fine geometry ──────────────────────────────────────
+  drawSriYantra(R * 0.5, t * 0.2);
+
+  // ── Layer 5 – Inner pulsing core ───────────────────────────────────────
+  const pulse = 0.04 * Math.sin(t * 3.5);
+  const cg = ctx.createRadialGradient(0, 0, 0, 0, 0, R * (0.22 + pulse));
+  cg.addColorStop(0,   `hsla(45,100%,90%,0.9)`);
+  cg.addColorStop(0.3, `hsla(35,100%,65%,0.7)`);
+  cg.addColorStop(1,   `hsla(25,100%,45%,0.0)`);
+  ctx.fillStyle = cg;
+  ctx.beginPath(); ctx.arc(0, 0, R * (0.22 + pulse), 0, Math.PI * 2); ctx.fill();
+
+  // ── Sparks ──────────────────────────────────────────────────────────────
+  for (const s of sparks) {
+    const life01 = s.life;
+    const sa     = Math.sin(life01 * Math.PI); // fade in/out
+    const sr     = s.radius * R;
+    const sx     = Math.cos(s.angle) * sr;
+    const sy     = Math.sin(s.angle) * sr;
+    ctx.beginPath();
+    ctx.arc(sx, sy, s.size * sa, 0, Math.PI * 2);
+    ctx.fillStyle = `hsla(${28 + s.hue},100%,70%,${0.9 * sa})`;
+    ctx.shadowBlur  = 12 * sa;
+    ctx.shadowColor = `hsla(${28 + s.hue},100%,60%,1)`;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+
+  ctx.restore();
+}
+
+// ── Glowing ring ─────────────────────────────────────────────────────────
+function drawRing(r, lw, t, hueOff) {
+  const segments = 360;
+  const dashes   = 6;   // interrupt into dashes
+  ctx.save();
+  ctx.rotate(t * 0.3);
+  ctx.lineWidth   = lw;
+  ctx.strokeStyle = `hsla(${28 + hueOff * 10},100%,65%,0.9)`;
+  ctx.shadowBlur  = 18;
+  ctx.shadowColor = `hsla(${28},100%,55%,1)`;
+  ctx.beginPath();
+  for (let i = 0; i < segments; i++) {
+    const a1 = (i / segments) * Math.PI * 2;
+    const a2 = ((i + 0.7) / segments) * Math.PI * 2; // gap
+    if (i % (Math.floor(segments / dashes)) === 0) ctx.moveTo(r * Math.cos(a1), r * Math.sin(a1));
+    else {
+      ctx.lineTo(r * Math.cos(a1), r * Math.sin(a1));
+      ctx.lineTo(r * Math.cos(a2), r * Math.sin(a2));
+    }
+  }
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.restore();
+}
+
+// ── Mandala ───────────────────────────────────────────────────────────────
+function drawMandala(R, petals, rot, hueOff, innerRatio) {
+  ctx.save();
+  ctx.rotate(rot);
+  const petalH = R * (1 - innerRatio) * 0.55;
+  const petalW = (Math.PI * 2 / petals) * R * innerRatio * 0.55;
+
+  for (let i = 0; i < petals; i++) {
+    const angle = (i / petals) * Math.PI * 2;
+    ctx.save();
+    ctx.rotate(angle);
+
+    // petal as a bezier
+    ctx.beginPath();
+    ctx.moveTo(0, R * innerRatio);
+    ctx.bezierCurveTo(
+       petalW, R * innerRatio + petalH * 0.5,
+       petalW, R - petalH * 0.3,
+       0, R
+    );
+    ctx.bezierCurveTo(
+      -petalW, R - petalH * 0.3,
+      -petalW, R * innerRatio + petalH * 0.5,
+       0, R * innerRatio
+    );
+
+    const g = ctx.createLinearGradient(0, R * innerRatio, 0, R);
+    g.addColorStop(0, `hsla(${35 + hueOff * 5},100%,65%,0.7)`);
+    g.addColorStop(1, `hsla(${20},100%,45%,0.1)`);
+    ctx.fillStyle   = g;
+    ctx.strokeStyle = `hsla(${28 + hueOff * 8},100%,70%,0.5)`;
+    ctx.lineWidth   = 0.8;
+    ctx.shadowBlur  = 8;
+    ctx.shadowColor = `hsla(28,100%,55%,0.8)`;
+    ctx.fill();
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.restore();
+  }
+
+  // dot ring at petal tips
+  ctx.strokeStyle = `hsla(${45},100%,75%,0.6)`;
+  ctx.lineWidth   = 0.8;
+  ctx.shadowBlur  = 6;
+  ctx.shadowColor = `hsla(40,100%,60%,1)`;
+  ctx.beginPath();
+  ctx.arc(0, 0, R, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  ctx.restore();
+}
+
+// ── Inner sacred geometry (simplified Sri-Yantra-style triangles) ─────────
+function drawSriYantra(R, rot) {
+  ctx.save();
+  ctx.rotate(rot);
+  ctx.strokeStyle = `hsla(40,100%,72%,0.6)`;
+  ctx.lineWidth   = 1;
+  ctx.shadowBlur  = 10;
+  ctx.shadowColor = `hsla(30,100%,55%,0.9)`;
+
+  // upward triangles
+  for (let i = 0; i < 4; i++) {
+    const scale = 1 - i * 0.18;
+    const ro    = i * 0.07;
+    ctx.save();
+    ctx.rotate(ro);
+    ctx.beginPath();
+    for (let k = 0; k < 3; k++) {
+      const a = (k / 3) * Math.PI * 2 - Math.PI / 2;
+      const x = Math.cos(a) * R * scale;
+      const y = Math.sin(a) * R * scale;
+      k === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // downward triangles (inverted)
+  for (let i = 0; i < 3; i++) {
+    const scale = 0.95 - i * 0.2;
+    const ro    = Math.PI + i * 0.1;
+    ctx.save();
+    ctx.rotate(ro);
+    ctx.beginPath();
+    for (let k = 0; k < 3; k++) {
+      const a = (k / 3) * Math.PI * 2 - Math.PI / 2;
+      const x = Math.cos(a) * R * scale;
+      const y = Math.sin(a) * R * scale;
+      k === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // inner hexagram spokes
+  for (let k = 0; k < 6; k++) {
+    const a = (k / 6) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(Math.cos(a) * R * 0.5, Math.sin(a) * R * 0.5);
+    ctx.stroke();
+  }
+
+  ctx.shadowBlur = 0;
+  ctx.restore();
+}
+
+// ─── Main loop ────────────────────────────────────────────────────────────
+let prevT = null;
+
+function loop(now) {
+  requestAnimationFrame(loop);
+
+  const dt = prevT ? Math.min((now - prevT) / 1000, 0.05) : 0.016;
+  prevT  = now;
+  globalT += dt;
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Draw mirrored video
+  ctx.save();
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  ctx.restore();
+
+  if (!landmarker || video.readyState < 2) return;
+  if (video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+
+  const results = landmarker.detectForVideo(video, performance.now());
+  const hands   = results.landmarks;
+
+  if (hands && hands.length > 0) {
+    status.textContent = hands.length > 1 ? 'Twin shields — Ancient Power' : 'Shield Manifested';
+    shieldAlpha = Math.min(shieldAlpha + dt * 2.5, 1);
+    updateSparks(dt);
+
+    for (const lms of hands) {
+      const W  = canvas.width;
+      const H  = canvas.height;
+      const pc = palmCenter(lms, W, H);
+      const pr = palmRadius(lms, W, H);
+
+      // draw shield on the non-mirrored coordinate plane
+      // (canvas is CSS-mirrored, so coordinates are already correct)
+      drawShield(pc.x, pc.y, pr, globalT, shieldAlpha);
+    }
+  } else {
+    status.textContent = 'Open your hand to the Ancient One…';
+    shieldAlpha = Math.max(shieldAlpha - dt * 3, 0);
+  }
+}
+
+// ─── Boot ─────────────────────────────────────────────────────────────────
+init().catch(err => {
+  loader.querySelector('.loader-text').textContent = 'Error: ' + err.message;
+  console.error(err);
+});
+</script>
+</body>
+</html>
